@@ -1,0 +1,140 @@
+# Study Assistant
+
+Paste notes or describe a topic → a real LLM turns it into **structured JSON**
+(flashcards or a quiz) → the UI parses that JSON into interactive, stateful
+components. There's no chat box anywhere — the model's output is data, not a
+message.
+
+## Setup
+
+```bash
+npm install
+npm run dev
+```
+
+Open http://localhost:3000. **No API key is required to try it** — with no
+key configured the app runs in an offline demo mode (see "Demo mode" below)
+so `npm install && npm run dev` works immediately for review.
+
+### Using a real model
+
+Copy `.env.example` to `.env.local` and fill in:
+
+```bash
+LLM_PROVIDER=openai-compatible   # or "gemini"
+LLM_API_KEY=sk-...
+LLM_MODEL=gpt-4o-mini            # or a Groq/OpenRouter/Ollama model name
+LLM_BASE_URL=https://api.openai.com/v1
+```
+
+`openai-compatible` works with OpenAI, Groq, OpenRouter, or a local Ollama
+server (`LLM_BASE_URL=http://localhost:11434/v1`) since they all share the
+`/chat/completions` shape. The key is only ever read server-side, inside
+`src/app/api/generate/route.ts` — it is never sent to the browser.
+
+## What it does
+
+1. Type or paste notes, or just a topic, into the input box.
+2. Pick **Flashcards** or **Quiz**.
+3. The app sends your text to `/api/generate` (server route), which prompts
+   the model to return one strict JSON shape (see `src/lib/prompt.ts` and
+   `src/types/study.ts`), validates it with Zod, and returns either the
+   parsed data or a typed error.
+4. Flashcards render as a flip-card deck — mark cards known / still
+   learning, shuffle, or filter down to only the ones you're still
+   learning.
+5. Quiz renders as a graded run — answer every question, submit, see a
+   grade stamp and per-question feedback, then **retest only the questions
+   you got wrong** (repeatable across rounds), or start over.
+
+## Handling bad AI output
+
+This was the main focus, per the brief. The pipeline treats the model as
+untrusted input at every step:
+
+- **Malformed / non-JSON output** — `validateResponse.ts` strips ```json
+  fences or stray prose, tries to extract the outermost `{...}` block, and
+  falls back to a typed `bad_json` error if `JSON.parse` still fails.
+- **Wrong shape** — even valid JSON is run through a Zod schema
+  (`StudySetSchema`). Missing fields, wrong types, or a `mode` that doesn't
+  match what was requested all produce a `bad_shape` error with a
+  human-readable explanation instead of crashing the UI.
+- **Empty response** — treated as its own `empty` error, distinct from bad
+  JSON.
+- **Slow / hung requests** — the server route aborts the upstream call after
+  25s and returns a `timeout` error; the client also has its own
+  `AbortController` per request.
+- **Failed requests** — network errors and upstream 4xx/5xx are caught and
+  mapped to typed errors, never left as unhandled rejections.
+- **Race conditions / stale responses** — `useGenerate.ts` tags every
+  request with an incrementing id and aborts the previous in-flight request
+  whenever a new one starts. If an old request somehow resolves after a
+  newer one, its result is dropped — a slow first response can never
+  overwrite what's currently on screen.
+- **No crashes** — every failure path renders `ErrorState` with a specific
+  message and a **Try again** button instead of a broken screen. There's
+  also an explicit empty/idle state before the first generation.
+
+You can trigger each failure path on demand (see "Demo mode" below) without
+needing a real broken model.
+
+## Demo mode
+
+With no `LLM_API_KEY` set, `src/lib/mockData.ts` generates plausible
+flashcards/quiz JSON locally from whatever you type, so the app is fully
+usable offline. It also recognizes a few debug strings you can type into the
+input box to exercise every failure path on purpose:
+
+| Type this into the input | Simulates |
+|---|---|
+| `__FORCE_MALFORMED__` | Model returns truncated/invalid JSON |
+| `__FORCE_EMPTY__` | Model returns an empty response |
+| `__FORCE_WRONG_SHAPE__` | Valid JSON that doesn't match the schema |
+| `__FORCE_TIMEOUT__` | Request times out |
+| `__FORCE_500__` | Upstream provider returns a server error |
+
+These triggers only exist in the mock provider — they're left in
+intentionally so failure handling can be demoed live without a flaky real
+model, and are easy to strip out of `src/lib/mockData.ts` if not wanted.
+
+## AI-usage note
+
+I used an AI assistant (Claude) while building this, for:
+- Scaffolding the Next.js project structure and component boilerplate.
+- Drafting the Zod schemas and the JSON-contract prompt text.
+- Drafting the flip-card CSS (3D transform) and the initial Tailwind theme
+  tokens.
+
+I reviewed, ran, and adjusted everything — in particular the request
+race-condition guard in `useGenerate.ts`, the JSON-repair logic in
+`validateResponse.ts`, and the provider abstraction in `lib/llm.ts` — and
+can walk through and extend any part of it.
+
+## Known limitations
+
+- Demo mode's flashcards/quiz are generated by simple sentence-splitting
+  heuristics, not a real model — they're intentionally "good enough to
+  exercise the UI," not high-quality study material. Swap in a real
+  provider (see Setup) for actual quality.
+- No persistence — refreshing the page clears the current set. Save/reload
+  sessions was a listed stretch goal and wasn't implemented.
+- No streaming — the response is rendered only once fully parsed and
+  validated, by design (reliably validating a stream of partial JSON was
+  out of scope for the time budget).
+- `response_format: json_object` (OpenAI-compatible branch) isn't supported
+  by every provider/model; smaller or local models may hit the JSON-repair
+  path in `validateResponse.ts` more often, which is exactly what it's for.
+- Only two block types (flashcards, quiz) — no mixed block rendering.
+
+## Time spent
+
+~7.5 hours: project setup and architecture (~1h), prompt/schema/validation
+pipeline (~2h), flashcards + quiz UI and state machines (~2.5h), styling/
+theme/responsiveness (~1.5h), testing failure paths + README (~0.5h).
+
+## Stack
+
+Next.js (App Router) · React · TypeScript · Tailwind CSS v4 · Zod ·
+lucide-react. No extra state library, form library, or animation library —
+kept intentionally lean for the scope of this assignment; all UI state is
+plain `useState`/`useMemo` in a handful of custom hooks and components.
